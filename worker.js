@@ -1,3 +1,4 @@
+import { classifyTransferFailure, failureDetail, outcomeFromDetail } from './draft-outcome.js';
 // x402-sub-agent-mcp
 // MCP tool server that manages x402 payment policy (coupons, enterprise
 // tiers, internal tokens, protected-route rules) for other AFO Workers,
@@ -16,7 +17,7 @@
 // on this for real mainnet money movement — the protocol is still young
 // and facilitator wire formats vary slightly between providers.
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 const WORKER = 'x402-sub-agent-mcp';
 const X402_VERSION = 1;
 const DEFAULT_FACILITATOR = 'https://x402.org/facilitator';
@@ -2105,7 +2106,7 @@ async function circleGaslessTransfer(env, a, authContext) {
   return {
     ok: success, agent_id: context.agent.agent_id, caller_id: context.caller_id,
     payer_address: payerAddress, destination_address: destinationAddress,
-    amount_atomic: atomicValue, receipt, verify: verify.data, settle: settle.data
+    amount_atomic: atomicValue, receipt, verify: verify.data, settle: settle.data, settle_http: settle.httpStatus
   };
 }
 
@@ -2144,6 +2145,7 @@ async function executeActionDraft(env, a, authContext) {
       tx_hash: existing.tx_hash || null,
       agent_id: existing.agent_id || null,
       detail: existing.error_detail || null,
+      ...(existing.status === 'failed' ? outcomeFromDetail(existing.error_detail) : {}),
       replayed: true
     };
   }
@@ -2197,7 +2199,8 @@ async function executeActionDraft(env, a, authContext) {
       resource: `action-draft:${draftId}`
     }, authContext);
   } catch (e) {
-    await dbRun(env, `UPDATE executed_drafts SET status='failed', error_detail=?, updated_at=? WHERE draft_id=?`, [String((e && e.message) || e).slice(0, 500), nowIso(), draftId]);
+    // A throw can't be placed relative to /settle from here, so it stays uncertain (money may have moved).
+    await dbRun(env, `UPDATE executed_drafts SET status='failed', error_detail=?, updated_at=? WHERE draft_id=?`, [JSON.stringify({ stage: 'exception', nothing_sent: false, reason: String((e && e.message) || e).slice(0, 300) }), nowIso(), draftId]);
     throw e;
   }
 
@@ -2209,7 +2212,10 @@ async function executeActionDraft(env, a, authContext) {
     || (transferResult && transferResult.settle && (transferResult.settle.transaction || transferResult.settle.txHash || transferResult.settle.transactionId))
     || null;
   const finalStatus = transferResult && transferResult.ok ? 'executed' : 'failed';
-  const errorDetail = transferResult && transferResult.ok ? null : JSON.stringify(transferResult && (transferResult.error || transferResult.verify || transferResult)).slice(0, 500);
+  // Record WHY it failed, settle response first (it is the step that moves money); before, the verify result was
+  // stored and the settle answer lost. The classification tells callers whether anything can have been sent.
+  const failure = finalStatus === 'failed' ? classifyTransferFailure(transferResult) : null;
+  const errorDetail = failure ? failureDetail(transferResult, failure) : null;
   await dbRun(env, `UPDATE executed_drafts SET status=?, tx_hash=?, error_detail=?, updated_at=? WHERE draft_id=?`, [finalStatus, txHash, errorDetail, nowIso(), draftId]);
 
   return {
@@ -2218,6 +2224,7 @@ async function executeActionDraft(env, a, authContext) {
     lifecycle: finalStatus,
     tx_hash: txHash,
     agent_id: context.agent.agent_id,
+    ...(failure ? { failure_stage: failure.stage, nothing_sent: failure.nothing_sent, reason: failure.reason } : {}),
     result: transferResult
   };
 }

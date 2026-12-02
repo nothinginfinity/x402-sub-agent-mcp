@@ -1,0 +1,40 @@
+{
+  "worker": "x402-sub-agent-mcp",
+  "version": "0.2.2",
+  "work_id": "X402-DRAFT-OUTCOME-01",
+  "action": "deploy: execute_action_draft records the settle answer and whether anything was sent",
+  "target": "worker.js, draft-outcome.js (new), tests/draft-outcome.test.js (new)",
+  "source_sha": "8389fdb (origin/main)",
+  "commit_sha": [
+    "6b9f898 (code)",
+    "724e47f92e25fd5ceb7b47c6bfcd1d8a10adf50a (version 0.2.1 -> 0.2.2)"
+  ],
+  "branch": "claude/slop-talk-mobile-test-gcgb65 (main + these two commits; deployed by workflow_dispatch on this branch, not merged to main)",
+  "approved_by": "Jared in session ('yes stage both and go', 2026-12-02)",
+  "contributor_role": "implementer and verifier (same contributor; not an independent review)",
+  "why": "Slop Talk board pass bpay_f961f1dc (draft slop-pass:bps_0bcd3d40-...) failed at /settle on 2026-11-25 (x402.org facilitator HTTP 200, success:false, no transaction). error_detail stored the verify result {isValid:true} and dropped the settle answer, and replays only said lifecycle 'failed', so Slop Talk could never close it. On-chain scan: no USDC left the payer 0x5ea0...5971 (balance 20 USDC).",
+  "diff": {
+    "draft-outcome.js": "classifyTransferFailure: refused_before_signing / verify_refused / settle_refused (explicit success:false, HTTP < 500, no tx) => nothing_sent true; settle_uncertain / exception => false. failureDetail stores the classification + settle (first), settle_http, verify, error (<= 1500 chars). outcomeFromDetail reads it back; pre-change rows stay unclassified.",
+    "worker.js": "executeActionDraft stores failureDetail and returns failure_stage, nothing_sent, reason on the first answer and every replay; thrown errors are stored as stage 'exception', nothing_sent false; circleGaslessTransfer also returns settle_http. VERSION 0.2.2."
+  },
+  "applied": {
+    "deploy_run": "https://github.com/nothinginfinity/x402-sub-agent-mcp/actions/runs/46925672743 (workflow_dispatch, ref claude/slop-talk-mobile-test-gcgb65, sha 724e47f; all steps success)",
+    "deployed_version": "71b30727-8952-4611-a9a7-b32f81f4ddbd",
+    "rollback_version": "b7df0054-25fb-46d1-8502-898abfa5af4a",
+    "secret_note": "The pipeline's existing 'Set MCP_AUTH_TOKEN secret' step re-uploaded MCP_AUTH_TOKEN from the repo secret, as on every deploy; no other secret, binding or migration changed.",
+    "migrations": "none"
+  },
+  "verification": {
+    "syntax": "node --check worker.js: ok",
+    "tests": "npm test: 66/66 (3 new in tests/draft-outcome.test.js)",
+    "bundle": "wrangler@4.45.0 deploy --dry-run: ok (210.96 KiB); bundle contains draft-outcome.js",
+    "deployment": "run 46925672743 inspected: Install, Set MCP_AUTH_TOKEN, Deploy all success; 'Current Version ID: 71b30727-...'",
+    "live": "GET /health version 0.2.2 ok:true; POST /mcp unauthenticated tools/list 401, unauthenticated execute_action_draft 401, bad bearer 401; /.well-known/oauth-protected-resource/mcp 200",
+    "not_performed": [
+      "No live execute_action_draft call (a typo in draft_id would start a real transfer); Slop Talk's sweep replays the stuck draft on its own schedule, and that legacy row stays unclassified by design.",
+      "Graph check: cairnstone_create_github_file_stone returned github_fetch_failed 404 for worker.js at 724e47f (the CairnStone GitHub token can't read this repo/ref). No stone or edge was created; chain HEAD untouched. The chain's last worker.js stone is ac73d3da (2026-08-17); November releases were never stoned.",
+      "Not merged to main: main is still 8389fdb, so the next push to main (which auto-deploys) would roll this change back unless these commits are merged first."
+    ]
+  },
+  "timestamp": "2026-12-02T16:40:00Z"
+}
