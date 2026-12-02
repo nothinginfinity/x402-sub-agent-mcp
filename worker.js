@@ -17,7 +17,7 @@ import { classifyTransferFailure, failureDetail, outcomeFromDetail } from './dra
 // on this for real mainnet money movement — the protocol is still young
 // and facilitator wire formats vary slightly between providers.
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 const WORKER = 'x402-sub-agent-mcp';
 const X402_VERSION = 1;
 const DEFAULT_FACILITATOR = 'https://x402.org/facilitator';
