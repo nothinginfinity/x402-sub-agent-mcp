@@ -52,6 +52,16 @@ x402-sub-agent-mcp runtime HEAD: 2a338a5507ba2097c505031866f454114e2f8df0f3d2de6
 x402-balance-ledger-mock runtime HEAD: 5dff1811e05b309f2e187301aa1bf4f3ce0d419092ec8a61dcaa9855f150799f
 ```
 
+Current as of 2026-12-03 (x402 CairnStone vault, cairnstone-v5 / `x402-cairnstone` Worker; manifest re-read after linking):
+
+```text
+x402-sub-agent-mcp runtime HEAD: 78b4200fa294174988516930811d36835d79dbbb276b86d90491c0897f7f8c87  (worker.js @ 9d470ab, v0.2.2, X402-DRAFT-OUTCOME-01)
+  supersedes db5817152c69e92e44dc7a6e51db698e86d1ef71c8bf3ca74f7aa405234bc0d2  (worker.js @ 8389fdb, v0.2.1; backfilled)
+  which supersedes ac73d3da470ab4fd...  (worker.js, 2026-08-17; releases in between were never stoned)
+  references 3d31100ae939bf8d6af3179177e95bf8e70d36d419c453c83b643b2a94496018  (draft-outcome.js @ 9d470ab, imported by worker.js)
+x402-balance-ledger-mock runtime HEAD: not re-checked in this update
+```
+
 These values are orientation anchors, not permanent constants. Always use the
 current manifest rather than timestamps or this historical declaration when
 they differ.
