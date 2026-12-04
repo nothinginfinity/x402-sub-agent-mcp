@@ -6,7 +6,7 @@
   "workers_dev": true,
   "vars": {
     "WORKER_NAME": "x402-sub-agent-mcp",
-    "X402_FACILITATOR_URL": "https://x402.org/facilitator"
+    "X402_FACILITATOR_URL": "https://x402-testnet-facilitator.jaredtechfit.workers.dev"
   },
   "d1_databases": [
     {
@@ -19,6 +19,10 @@
     {
       "binding": "MOCK_FACILITATOR",
       "service": "x402-mock-facilitator"
+    },
+    {
+      "binding": "TESTNET_FACILITATOR",
+      "service": "x402-testnet-facilitator"
     }
   ]
 }
