@@ -1,4 +1,5 @@
 import { classifyTransferFailure, failureDetail, outcomeFromDetail } from './draft-outcome.js';
+import { DEFAULT_FACILITATOR, TRUSTED_REAL_FACILITATORS, TEST_ONLY_MOCK_FACILITATORS, WORKERS_DEV_SERVICE_BINDINGS, TESTNET_FACILITATOR_URL, canonicalFacilitatorUrl, facilitatorPolicyDecision } from './facilitators.js';
 // x402-sub-agent-mcp
 // MCP tool server that manages x402 payment policy (coupons, enterprise
 // tiers, internal tokens, protected-route rules) for other AFO Workers,
@@ -17,16 +18,9 @@ import { classifyTransferFailure, failureDetail, outcomeFromDetail } from './dra
 // on this for real mainnet money movement — the protocol is still young
 // and facilitator wire formats vary slightly between providers.
 
-const VERSION = '0.2.2';
+const VERSION = '0.3.0';
 const WORKER = 'x402-sub-agent-mcp';
 const X402_VERSION = 1;
-const DEFAULT_FACILITATOR = 'https://x402.org/facilitator';
-const TRUSTED_REAL_FACILITATORS = new Set([
-  'https://x402.org/facilitator'
-]);
-const TEST_ONLY_MOCK_FACILITATORS = new Set([
-  'https://x402-mock-facilitator.jaredtechfit.workers.dev'
-]);
 
 // Known ERC-20 addresses for convenience auto-fill. Always verify against
 // https://developers.circle.com/stablecoins/usdc-contract-addresses before
@@ -1371,9 +1365,6 @@ function decodePaymentHeader(b64) {
 // facilitators get routed through a Service Binding instead; anything else
 // (the public internet, or a facilitator on a custom domain) uses a plain
 // fetch() as normal.
-const WORKERS_DEV_SERVICE_BINDINGS = {
-  'x402-mock-facilitator.jaredtechfit.workers.dev': 'MOCK_FACILITATOR'
-};
 
 // Best-effort ERC-20 balanceOf() read via a public RPC. Returns null
 // (never throws) on any failure — this is a fast-fail optimization,
@@ -1394,40 +1385,6 @@ async function getOnChainBalance(rpcUrl, tokenAddress, ownerAddress) {
   } catch (e) {
     return null;
   }
-}
-
-function canonicalFacilitatorUrl(value) {
-  try {
-    const parsed = new URL(clean(value));
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) return null;
-    parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
-    return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname);
-  } catch {
-    return null;
-  }
-}
-
-function paymentAssetSymbol(body) {
-  const requirements = body && body.paymentRequirements;
-  return clean(requirements && requirements.extra && requirements.extra.name || requirements && requirements.asset).toUpperCase();
-}
-
-function facilitatorPolicyDecision(env, facilitatorUrl, body) {
-  const resolved = clean(facilitatorUrl) || clean(env.X402_FACILITATOR_URL) || DEFAULT_FACILITATOR;
-  const canonical = canonicalFacilitatorUrl(resolved);
-  const asset = paymentAssetSymbol(body);
-  const mockMode = clean(env.X402_MOCK_ASSET_MODE).toLowerCase() === 'enabled';
-  if (canonical && TRUSTED_REAL_FACILITATORS.has(canonical)) return { ok: true, url: canonical, mode: 'trusted_real', asset };
-  if (canonical && TEST_ONLY_MOCK_FACILITATORS.has(canonical) && mockMode && asset === 'MOCKUSD') {
-    return { ok: true, url: canonical, mode: 'test_mock', asset };
-  }
-  return {
-    ok: false,
-    error: 'untrusted_facilitator',
-    detail: 'facilitator is not approved for this settlement asset',
-    facilitator_url: canonical || null,
-    asset: asset || null
-  };
 }
 
 async function facilitatorCall(env, facilitatorUrl, path, body) {
@@ -3740,6 +3697,14 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     try {
       if (url.pathname === '/' || url.pathname === '/status' || url.pathname === '/health') return j(status(env));
+      // Our facilitator has no public URL; relay its /status (relayer address, ETH balance, settles left, low_balance).
+      if (url.pathname === '/facilitator-status' && req.method === 'GET') {
+        if (!env.TESTNET_FACILITATOR || typeof env.TESTNET_FACILITATOR.fetch !== 'function') return j({ ok: false, error: 'testnet_facilitator_not_bound' }, 503);
+        try {
+          const r = await env.TESTNET_FACILITATOR.fetch(TESTNET_FACILITATOR_URL + '/status');
+          return j({ ...(await r.json()), via: 'service_binding', default_facilitator: env.X402_FACILITATOR_URL || DEFAULT_FACILITATOR }, r.ok ? 200 : 502);
+        } catch (e) { return j({ ok: false, error: 'testnet_facilitator_unreachable' }, 502); }
+      }
       if (url.pathname === '/tools') return j({ ok: true, tools: toolSchemas });
       if (url.pathname === '/mcp') {
         // GET has no JSON-RPC body: routing it into handleMcp produced a
