@@ -1410,3 +1410,74 @@ test('when CONSOLE_ADMIN_PASSWORD is not configured on env, no bearer value can 
 });
 
 function nowIsoTest() { return new Date().toISOString(); }
+
+// ---- admin_set_agent_limits (LIMITS_ADMIN_TOKEN): Slop Talk's moderator wallet-limits control ----------
+function seedLimitsAgent(env, { agentId = 'agent-limits', transfer = '20000', budget = '100000', spent = '30000' } = {}) {
+  const ts = nowIsoTest();
+  env.DB.table('agents').push({ agent_id: agentId, display_name: 'Limits Agent', status: 'active', created_at: ts, updated_at: ts });
+  env.DB.table('agent_permissions').push({ id: 'perm-lim', agent_id: agentId, capability: 'circle_gasless_transfer', effect: 'allow', network: 'base-sepolia', asset: 'USDC', max_amount_atomic: transfer, created_at: ts, updated_at: ts });
+  env.DB.table('agent_budgets').push({ id: 'budget-lim', agent_id: agentId, network: 'base-sepolia', asset: 'USDC', period: 'lifetime', limit_atomic: budget, spent_atomic: spent, status: 'active', created_at: ts, updated_at: ts });
+  return agentId;
+}
+const limits = (env, token, args) => mcp(env, token, 'tools/call', { name: 'admin_set_agent_limits', arguments: args });
+
+test('LIMITS_ADMIN_TOKEN raises an agent\'s cap and budget within ceilings, audits every attempt, and changes nothing else', async () => {
+  const env = makeEnv();
+  env.LIMITS_ADMIN_TOKEN = 'a-strong-limits-admin-token';
+  const agentId = seedLimitsAgent(env);
+  const ok = toolPayload(await limits(env, env.LIMITS_ADMIN_TOKEN, { agent_id: agentId, transfer_max_atomic: '100000', budget_atomic: '1000000' }));
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.before, { transfer_max_atomic: '20000', budget_atomic: '100000', spent_atomic: '30000' });
+  assert.deepEqual(ok.after, { transfer_max_atomic: '100000', budget_atomic: '1000000', spent_atomic: '30000' });
+  assert.equal(env.DB.table('agent_permissions').find(r => r.id === 'perm-lim').max_amount_atomic, '100000');
+  const b = env.DB.table('agent_budgets').find(r => r.id === 'budget-lim');
+  assert.equal(b.limit_atomic, '1000000'); assert.equal(b.spent_atomic, '30000');
+  // One field alone keeps the other.
+  assert.equal(toolPayload(await limits(env, env.LIMITS_ADMIN_TOKEN, { agent_id: agentId, transfer_max_atomic: '50000' })).after.budget_atomic, '1000000');
+  // Ceilings and invariants.
+  const err = async args => toolPayload(await limits(env, env.LIMITS_ADMIN_TOKEN, { agent_id: agentId, ...args })).error_code || toolPayload(await limits(env, env.LIMITS_ADMIN_TOKEN, { agent_id: agentId, ...args })).error;
+  assert.equal(await err({ budget_atomic: '50000001' }), 'budget_above_ceiling');
+  assert.equal(await err({ budget_atomic: '20000' }), 'budget_below_spent');
+  assert.equal(await err({ transfer_max_atomic: '5000001' }), 'transfer_above_ceiling');
+  assert.equal(await err({ transfer_max_atomic: '2000000' }), 'transfer_above_budget');
+  assert.equal(await err({ transfer_max_atomic: '-5' }), 'invalid_amount');
+  assert.equal(await err({ transfer_max_atomic: '0' }), 'invalid_amount');
+  assert.equal(await err({}), 'invalid_request');
+  assert.equal(await err({ network: 'base' }), 'testnet_only');
+  assert.equal(toolPayload(await limits(env, env.LIMITS_ADMIN_TOKEN, { agent_id: 'no-such-agent', budget_atomic: '1' })).error_code || 'x', 'unknown_agent');
+  // Nothing changed by the refused attempts.
+  assert.equal(env.DB.table('agent_permissions').find(r => r.id === 'perm-lim').max_amount_atomic, '50000');
+  assert.equal(env.DB.table('agent_budgets').find(r => r.id === 'budget-lim').limit_atomic, '1000000');
+  const audit = env.DB.table('agent_context_audit').filter(r => r.capability === 'admin_set_agent_limits');
+  assert.ok(audit.some(r => r.outcome === 'allowed') && audit.some(r => r.outcome === 'denied'));
+  assert.ok(!JSON.stringify(audit).includes(env.LIMITS_ADMIN_TOKEN));
+});
+
+test('LIMITS_ADMIN_TOKEN can call only admin_set_agent_limits (on /mcp and /call); other credentials can\'t call it', async () => {
+  const env = makeEnv();
+  env.LIMITS_ADMIN_TOKEN = 'a-strong-limits-admin-token';
+  env.CONSOLE_ADMIN_PASSWORD = 'a-strong-console-passphrase';
+  const agentId = seedLimitsAgent(env);
+  for (const name of ['admin_assign_agent_wallet', 'admin_rotate_agent_bearer', 'admin_list_agent_credentials', 'circle_transfer', 'resolve_agent_context']) {
+    assert.equal((await mcp(env, env.LIMITS_ADMIN_TOKEN, 'tools/call', { name, arguments: { agent_id: agentId } })).response.status, 403, name);
+    const viaCall = await json(await request(env, '/call', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + env.LIMITS_ADMIN_TOKEN }, body: JSON.stringify({ name, arguments: { agent_id: agentId } }) }));
+    assert.equal(viaCall.response.status, 403, '/call ' + name);
+  }
+  // The console password (credential hygiene only) is now limited on /call too, and can't set limits.
+  const consoleCall = await json(await request(env, '/call', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + env.CONSOLE_ADMIN_PASSWORD }, body: JSON.stringify({ name: 'admin_set_agent_limits', arguments: { agent_id: agentId, budget_atomic: '200000' } }) }));
+  assert.equal(consoleCall.response.status, 403);
+  assert.equal((await limits(env, env.CONSOLE_ADMIN_PASSWORD, { agent_id: agentId, budget_atomic: '200000' })).response.status, 403);
+  // An agent's own bearer can't raise its own limits.
+  const agentBearer = 'afo_x402_limits_agent_bearer';
+  env.DB.table('agent_credentials').push({ id: 'cred-lim', agent_id: agentId, credential_type: 'bearer_token', credential_key: sha256Hex(agentBearer), status: 'active', metadata_json: '{}', created_at: nowIsoTest(), updated_at: nowIsoTest() });
+  assert.equal((await limits(env, agentBearer, { agent_id: agentId, budget_atomic: '200000' })).response.status, 403);
+  assert.equal(env.DB.table('agent_budgets').find(r => r.id === 'budget-lim').limit_atomic, '100000');
+});
+
+test('when LIMITS_ADMIN_TOKEN is not configured, no bearer value can satisfy the limits-admin mode', async () => {
+  const env = makeEnv();
+  seedLimitsAgent(env);
+  for (const attempt of ['', 'undefined', 'null', 'guess']) {
+    assert.equal((await limits(env, attempt, { agent_id: 'agent-limits', budget_atomic: '200000' })).response.status, 401, attempt);
+  }
+});
