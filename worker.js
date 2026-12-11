@@ -114,6 +114,7 @@ function parseUsdcToAtomicStrict(input) {
 const BUDGET_DEFAULT_LIFETIME_ATOMIC = '5000000';   // 5.00 USDC default lifetime
 const BUDGET_MAX_LIFETIME_ATOMIC     = '50000000';  // 50.00 USDC hard ceiling
 const BUDGET_DEFAULT_TRANSFER_ATOMIC = '500000';    // 0.50 USDC default per-transfer
+const LIMITS_MAX_TRANSFER_ATOMIC     = '5000000';   // 5.00 USDC hard ceiling for admin_set_agent_limits
 // Per-transfer authority is DERIVED (min(default, lifetime)), never a second
 // consent input, and never raised implicitly on re-consent.
 
@@ -431,6 +432,60 @@ function isCredentialAdminAuthorized(authContext) {
     (authContext.mode === 'oauth' && (authContext.scope || []).includes(OAUTH_ADMIN_SCOPE)) ||
     authContext.mode === 'console_credential_admin'
   ));
+}
+
+// ---- admin_set_agent_limits: change an existing agent's cap and/or budget (testnet only) ----
+// Updates only agent_permissions.max_amount_atomic (circle_gasless_transfer, allow) and the
+// active lifetime agent_budgets.limit_atomic. Never creates wallets or permissions, never
+// changes spent_atomic, credentials or bindings. Hard ceilings: budget <= BUDGET_MAX_LIFETIME_ATOMIC,
+// cap <= LIMITS_MAX_TRANSFER_ATOMIC and <= budget; budget >= spent. Every attempt is audited.
+function isLimitsAdminAuthorized(authContext) {
+  return !!(authContext && authContext.ok && (
+    (authContext.mode === 'oauth' && (authContext.scope || []).includes(OAUTH_ADMIN_SCOPE)) ||
+    authContext.mode === 'limits_admin'
+  ));
+}
+async function adminSetAgentLimits(env, a, authContext) {
+  if (!isLimitsAdminAuthorized(authContext)) {
+    return agentContextError('permission_denied', 'OAuth mcp:admin or limits-admin authentication is required');
+  }
+  const agentId = clean(a && a.agent_id);
+  const network = clean(a && a.network) || 'base-sepolia';
+  const asset = clean(a && a.asset) || 'USDC';
+  const via = authContext.mode === 'limits_admin' ? 'limits_admin' : 'oauth_admin';
+  const deny = async (code, detail, extra) => {
+    await writeAgentContextAudit(env, { agent: { agent_id: agentId || null }, capability: 'admin_set_agent_limits', network, asset }, 'denied', code, { detail: detail + ' (via=' + via + ')' });
+    return agentContextError(code, detail, extra);
+  };
+  if (!agentId) return deny('invalid_request', 'agent_id is required');
+  if (network !== 'base-sepolia' || asset !== 'USDC') return deny('testnet_only', 'limits can only be changed for USDC on base-sepolia');
+  const isAtomic = v => typeof v === 'string' && /^[0-9]{1,18}$/.test(v) && BigInt(v) > 0n;
+  const wantTransfer = a && a.transfer_max_atomic != null && a.transfer_max_atomic !== '' ? String(a.transfer_max_atomic) : null;
+  const wantBudget = a && a.budget_atomic != null && a.budget_atomic !== '' ? String(a.budget_atomic) : null;
+  if (!wantTransfer && !wantBudget) return deny('invalid_request', 'transfer_max_atomic or budget_atomic is required');
+  if ((wantTransfer && !isAtomic(wantTransfer)) || (wantBudget && !isAtomic(wantBudget))) return deny('invalid_amount', 'amounts are positive integers in atomic units (6 decimals)');
+  const agent = await dbFirst(env, `SELECT * FROM agents WHERE agent_id = ? AND status = 'active'`, [agentId]);
+  if (!agent) return deny('unknown_agent', 'active agent does not exist', { agent_id: agentId });
+  const perm = await dbFirst(env, `SELECT * FROM agent_permissions WHERE agent_id = ? AND capability = 'circle_gasless_transfer' AND effect = 'allow' AND network = ? AND asset = ?`, [agentId, network, asset]);
+  const budget = await dbFirst(env, `SELECT * FROM agent_budgets WHERE agent_id = ? AND network = ? AND asset = ? AND period = 'lifetime' AND status = 'active'`, [agentId, network, asset]);
+  if (!perm || !budget) return deny('no_wallet_limits', 'this agent has no transfer permission and active budget to change; assign a wallet first', { agent_id: agentId });
+  const before = { transfer_max_atomic: String(perm.max_amount_atomic ?? '0'), budget_atomic: String(budget.limit_atomic), spent_atomic: String(budget.spent_atomic || '0') };
+  const nextBudget = BigInt(wantBudget || before.budget_atomic);
+  const nextTransfer = BigInt(wantTransfer || before.transfer_max_atomic);
+  if (nextBudget > BigInt(BUDGET_MAX_LIFETIME_ATOMIC)) return deny('budget_above_ceiling', 'budget may be at most ' + BUDGET_MAX_LIFETIME_ATOMIC + ' atomic', { max_budget_atomic: BUDGET_MAX_LIFETIME_ATOMIC });
+  if (nextBudget < BigInt(before.spent_atomic)) return deny('budget_below_spent', 'budget can\'t be lower than what is already spent', { spent_atomic: before.spent_atomic });
+  if (nextTransfer > BigInt(LIMITS_MAX_TRANSFER_ATOMIC)) return deny('transfer_above_ceiling', 'per-transfer cap may be at most ' + LIMITS_MAX_TRANSFER_ATOMIC + ' atomic', { max_transfer_atomic: LIMITS_MAX_TRANSFER_ATOMIC });
+  if (nextTransfer > nextBudget) return deny('transfer_above_budget', 'the per-transfer cap can\'t be higher than the budget');
+  const ts = nowIso();
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE agent_permissions SET max_amount_atomic = ?, updated_at = ? WHERE id = ?`).bind(nextTransfer.toString(), ts, perm.id),
+    env.DB.prepare(`UPDATE agent_budgets SET limit_atomic = ?, updated_at = ? WHERE id = ?`).bind(nextBudget.toString(), ts, budget.id)
+  ]);
+  const after = { transfer_max_atomic: nextTransfer.toString(), budget_atomic: nextBudget.toString(), spent_atomic: before.spent_atomic };
+  await writeAgentContextAudit(env, { agent, capability: 'admin_set_agent_limits', network, asset }, 'allowed', null, {
+    detail: 'limits changed (via=' + via + ') transfer ' + before.transfer_max_atomic + '->' + after.transfer_max_atomic + ', budget ' + before.budget_atomic + '->' + after.budget_atomic
+  });
+  return { ok: true, agent_id: agentId, network, asset, before, after };
 }
 
 async function adminRotateAgentBearer(env, a, authContext) {
@@ -2267,6 +2322,7 @@ const toolSchemas = [
     inputSchema: obj({ draft: obj({ draft_id: str, kind: str, source_wallet_id: str, destination_address: str, amount_atomic: str, network: str, asset: str }, ['draft_id', 'kind', 'destination_address', 'amount_atomic']) }, ['draft']) },
 
   { name: 'admin_assign_agent_wallet', description: 'Admin-only: assign a Circle wallet, budget, permissions, and a server-generated one-time bearer credential to an explicit agent_id.', inputSchema: obj({ agent_id: str, display_name: str, wallet_id: str, network: str, asset: str, budget_atomic: str, transfer_max_atomic: str }, ['agent_id', 'wallet_id', 'budget_atomic']) },
+  { name: 'admin_set_agent_limits', description: 'OAuth mcp:admin OR limits-admin (LIMITS_ADMIN_TOKEN): change an existing active agent\'s per-transfer cap and/or lifetime budget on Base Sepolia (testnet only). Budget must stay at or above what is already spent and at most ' + BUDGET_MAX_LIFETIME_ATOMIC + ' atomic; the per-transfer cap must stay at most the budget and at most ' + LIMITS_MAX_TRANSFER_ATOMIC + ' atomic. Never touches wallets, credentials, spent amounts or bindings. Audited.', inputSchema: obj({ agent_id: str, network: str, asset: str, transfer_max_atomic: str, budget_atomic: str }, ['agent_id']) },
   { name: 'admin_rotate_agent_bearer', description: 'OAuth mcp:admin OR console credential-admin (CONSOLE_ADMIN_PASSWORD): revoke active per-agent bearer credentials for an existing active agent and mint exactly one replacement bearer. Credential-only operation: does not modify wallet assignment, permissions, budgets, spent amounts, or OAuth bindings. Returns the raw afo_x402_ token once and persists only its SHA-256 fingerprint.', inputSchema: obj({ agent_id: str }, ['agent_id']) },
   { name: 'admin_list_agent_credentials', description: 'OAuth mcp:admin OR console credential-admin (CONSOLE_ADMIN_PASSWORD): read-only credential inventory (agent_id, display_name, credential_type, status, created_at, updated_at, fingerprint_prefix) for one agent or all agents. Never returns a raw token -- none are stored server-side.', inputSchema: obj({ agent_id: str }) },
   { name: 'admin_bind_oauth_identity', description: 'Admin-only: arm capture-on-first-connect for a trusted OAuth client family (claude|chatgpt|perplexity) toward an explicit active agent_id. Writes only a pending arm; the next OAuth session for that family with no existing credential is atomically bound to the agent at resolve time. Idempotent; refuses if the family is already armed or bound to a different active agent.', inputSchema: obj({ agent_id: str, family: str }, ['agent_id', 'family']) },
@@ -2322,6 +2378,7 @@ async function callTool(env, name, args, authContext) {
     case 'resolve_agent_context': return resolveAgentContextTool(env, a, authContext);
     case 'provision_agent_context_self': return agentContextError('deprecated', 'provision_agent_context_self is deprecated; use admin_assign_agent_wallet for onboarding');
     case 'admin_assign_agent_wallet': return adminAssignAgentWallet(env, a, authContext);
+    case 'admin_set_agent_limits': return adminSetAgentLimits(env, a, authContext);
     case 'admin_rotate_agent_bearer': return adminRotateAgentBearer(env, a, authContext);
     case 'admin_list_agent_credentials': return adminListAgentCredentials(env, a, authContext);
     case 'admin_bind_oauth_identity': return adminBindOauthIdentity(env, a, authContext);
@@ -2510,6 +2567,11 @@ const CONSOLE_CREDENTIAL_ADMIN_TOOLS = new Set([
 ]);
 function consoleCredentialAdminToolAllowed(toolName) {
   return CONSOLE_CREDENTIAL_ADMIN_TOOLS.has(toolName);
+}
+// Same idea for mode:'limits_admin' (LIMITS_ADMIN_TOKEN): its entire authority is this list.
+const LIMITS_ADMIN_TOOLS = new Set(['admin_set_agent_limits']);
+function limitsAdminToolAllowed(toolName) {
+  return LIMITS_ADMIN_TOOLS.has(toolName);
 }
 
 // ---- crypto / encoding helpers ----
@@ -3555,6 +3617,10 @@ async function authenticate(req, env) {
   // isCredentialAdminAuthorized() -- it must never be treated as equivalent to
   // OAUTH_ADMIN_SCOPE or MCP_AUTH_TOKEN anywhere else.
   if (env.CONSOLE_ADMIN_PASSWORD && timingSafeEqual(token, env.CONSOLE_ADMIN_PASSWORD)) return { ok: true, mode: 'console_credential_admin', raw_token: token };
+  // Narrow, separate secret for Slop Talk's moderator "wallet limits" control. Recognized ONLY by
+  // adminSetAgentLimits via isLimitsAdminAuthorized(), and pre-dispatch-gated to that one tool
+  // (LIMITS_ADMIN_TOOLS). Never equivalent to OAUTH_ADMIN_SCOPE or MCP_AUTH_TOKEN anywhere else.
+  if (env.LIMITS_ADMIN_TOKEN && timingSafeEqual(token, env.LIMITS_ADMIN_TOKEN)) return { ok: true, mode: 'limits_admin', raw_token: token };
   const row = await verifyOauthAccessToken(env, token);
   if (!row) {
     // Per-agent bearer token (A1): only reached when the token is NEITHER the
@@ -3647,6 +3713,13 @@ async function handleMcp(req, env) {
       if (auth.mode === 'agent' && !agentToolAllowed(toolName)) {
         await traceFromRequest(env, req, { event_type: 'scope_denied', client_id: null, request_id: reqId, http_status: 403, latency_ms: Date.now() - mT0, outcome: 'denied', error: 'agent_tool_not_allowed', metadata: { tool_name: toolName, mode: 'agent', agent_id: auth.agent_id || null } });
         return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32002, message: 'agent_tool_not_allowed: this agent bearer token cannot call ' + toolName } }), {
+          status: 403,
+          headers: { ...CORS, 'content-type': 'application/json;charset=utf-8', 'cache-control': 'no-store' }
+        });
+      }
+      if (auth.mode === 'limits_admin' && !limitsAdminToolAllowed(toolName)) {
+        await traceFromRequest(env, req, { event_type: 'scope_denied', client_id: null, request_id: reqId, http_status: 403, latency_ms: Date.now() - mT0, outcome: 'denied', error: 'limits_admin_tool_not_allowed', metadata: { tool_name: toolName, mode: 'limits_admin' } });
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32002, message: 'limits_admin_tool_not_allowed: this credential cannot call ' + toolName } }), {
           status: 403,
           headers: { ...CORS, 'content-type': 'application/json;charset=utf-8', 'cache-control': 'no-store' }
         });
@@ -3776,6 +3849,13 @@ export default {
         const body = await readJson(req);
         if (auth.mode === 'agent' && !agentToolAllowed(body.name)) {
           return j({ ok: false, error: 'agent_tool_not_allowed: this agent bearer token cannot call ' + body.name }, 403);
+        }
+        // The narrow admin secrets are limited to their allow-lists here too (same as /mcp).
+        if (auth.mode === 'console_credential_admin' && !consoleCredentialAdminToolAllowed(body.name)) {
+          return j({ ok: false, error: 'console_credential_admin_tool_not_allowed: this credential cannot call ' + body.name }, 403);
+        }
+        if (auth.mode === 'limits_admin' && !limitsAdminToolAllowed(body.name)) {
+          return j({ ok: false, error: 'limits_admin_tool_not_allowed: this credential cannot call ' + body.name }, 403);
         }
         if (auth.mode === 'oauth' && !oauthToolAllowedForScopes(body.name, auth.scope)) {
           await oauthAudit(env, 'scope_denied', { subject: auth.subject, client_id: auth.client_id, tool_name: body.name, detail: 'scope=' + auth.scope.join(' ') });
