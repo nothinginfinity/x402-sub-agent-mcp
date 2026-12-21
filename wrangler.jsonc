@@ -6,7 +6,8 @@
   "workers_dev": true,
   "vars": {
     "WORKER_NAME": "x402-sub-agent-mcp",
-    "X402_FACILITATOR_URL": "https://x402-testnet-facilitator.jaredtechfit.workers.dev"
+    "X402_FACILITATOR_URL": "https://x402-testnet-facilitator.jaredtechfit.workers.dev",
+    "PROVISION_WALLET_SET_ID": "7dc8fcf9-bb7b-530b-9ca1-5d88b317b20e"
   },
   "d1_databases": [
     {
