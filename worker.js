@@ -488,6 +488,75 @@ async function adminSetAgentLimits(env, a, authContext) {
   return { ok: true, agent_id: agentId, network, asset, before, after };
 }
 
+// ---- admin_provision_agent_wallet: create ONE new testnet wallet for a NEW Slop Talk account ----
+// Slop Talk's moderator "Create wallet" button (2026-12-21, Jared: "Build the button"). Creates one Circle wallet on
+// Base Sepolia in the configured wallet set (var PROVISION_WALLET_SET_ID), assigns it to a NEW agent_id with the fixed
+// starter limits (0.02 USDC per transfer, 0.10 USDC lifetime budget; raise them later with admin_set_agent_limits),
+// and returns a fresh bearer ONCE (only its SHA-256 is stored). It never re-keys or changes an existing agent, never
+// moves money and never funds a wallet. Authority: OAuth mcp:admin, or the separate PROVISION_ADMIN_TOKEN secret
+// (mode 'provision_admin'), which is allow-listed to this one tool and limited to agent ids that start with "slop-",
+// to PROVISION_DAILY_MAX wallets per UTC day. Every attempt is audited without the token.
+const PROVISION_TRANSFER_ATOMIC = '20000';   // 0.02 USDC starter per-transfer cap
+const PROVISION_BUDGET_ATOMIC   = '100000';  // 0.10 USDC starter lifetime budget
+const PROVISION_DAILY_MAX       = 10;
+const PROVISION_AGENT_ID        = /^slop-[a-z0-9][a-z0-9-]{1,58}[a-z0-9]$/;
+function isProvisionAdminAuthorized(authContext) {
+  return !!(authContext && authContext.ok && (
+    (authContext.mode === 'oauth' && (authContext.scope || []).includes(OAUTH_ADMIN_SCOPE)) ||
+    authContext.mode === 'provision_admin'
+  ));
+}
+async function adminProvisionAgentWallet(env, a, authContext) {
+  if (!isProvisionAdminAuthorized(authContext)) {
+    return agentContextError('permission_denied', 'OAuth mcp:admin or provision-admin authentication is required');
+  }
+  const agentId = clean(a && a.agent_id).toLowerCase();
+  const displayName = clean(a && a.display_name).slice(0, 80) || agentId;
+  const via = authContext.mode === 'provision_admin' ? 'provision_admin' : 'oauth_admin';
+  const network = 'base-sepolia', asset = 'USDC';
+  const deny = async (code, detail, extra) => {
+    await writeAgentContextAudit(env, { agent: { agent_id: agentId || null }, capability: 'admin_provision_agent_wallet', network, asset }, 'denied', code, { detail: detail + ' (via=' + via + ')' });
+    return agentContextError(code, detail, extra);
+  };
+  if (!PROVISION_AGENT_ID.test(agentId)) return deny('invalid_agent_id', 'agent_id must be "slop-" plus 3-60 lowercase letters, digits or hyphens');
+  const walletSetId = clean(env.PROVISION_WALLET_SET_ID);
+  if (!walletSetId) return deny('provision_not_configured', 'PROVISION_WALLET_SET_ID is not set on this Worker');
+  // A new account only: never touch an agent that exists, active or not.
+  const existing = await dbFirst(env, `SELECT agent_id, status FROM agents WHERE agent_id = ?`, [agentId]);
+  if (existing) return deny('agent_exists', 'this agent_id already exists; change its limits with admin_set_agent_limits or its key with admin_rotate_agent_bearer', { agent_id: agentId });
+  const since = new Date(); since.setUTCHours(0, 0, 0, 0);
+  const today = await dbFirst(env, `SELECT COUNT(*) AS n FROM agent_context_audit WHERE capability = 'admin_provision_agent_wallet' AND outcome = 'allowed' AND created_at >= ?`, [since.toISOString()]);
+  if (Number(today && today.n || 0) >= PROVISION_DAILY_MAX) return deny('daily_limit', 'at most ' + PROVISION_DAILY_MAX + ' wallets can be created per UTC day');
+  // 1. One new Circle wallet on Base Sepolia.
+  let walletId = null;
+  try {
+    const created = await circleCreateWallets(env, { wallet_set_id: walletSetId, blockchain: DEFAULT_CIRCLE_BLOCKCHAIN, count: 1 });
+    const w = created && created.result && created.result.data && created.result.data.wallets && created.result.data.wallets[0];
+    walletId = w && clean(w.id);
+    if (!created.ok || !walletId) return deny('circle_create_failed', 'Circle did not create a wallet (HTTP ' + (created && created.http_status) + ')');
+  } catch (e) {
+    return deny('circle_create_failed', 'Circle did not create a wallet: ' + String(e && e.message || e).slice(0, 160));
+  }
+  // 2. Assign it with the starter limits (re-reads the wallet from Circle and checks its network).
+  let assigned;
+  try {
+    assigned = await upsertAgentWallet(env, { agent_id: agentId, display_name: displayName, wallet_id: walletId, network, asset, budget_atomic: PROVISION_BUDGET_ATOMIC, transfer_max_atomic: PROVISION_TRANSFER_ATOMIC });
+  } catch (e) {
+    return deny('assign_failed', 'wallet ' + walletId + ' was created but not assigned: ' + String(e && e.message || e).slice(0, 160), { wallet_id: walletId });
+  }
+  if (!assigned.ok) return deny(assigned.error_code || 'assign_failed', assigned.detail || 'wallet not assigned', { wallet_id: walletId });
+  // 3. A fresh bearer, shown once; only its fingerprint is kept.
+  const rawToken = randomBearerToken();
+  const fingerprint = await sha256Hex(rawToken);
+  const attached = await attachAgentCredential(env, { agent_id: agentId, credential_type: 'bearer_token', credential_key: fingerprint, metadata: { source: 'admin_provision_agent_wallet', via, fingerprint: 'sha256' } });
+  if (!attached.ok) return deny(attached.error_code || 'credential_failed', attached.detail || 'bearer not attached', { wallet_id: walletId });
+  await writeAgentContextAudit(env, { agent: { agent_id: agentId }, wallet: { wallet_address: assigned.wallet_address }, capability: 'admin_provision_agent_wallet', network, asset }, 'allowed', null, {
+    detail: 'wallet created and assigned (via=' + via + ') wallet ' + walletId + ', cap ' + PROVISION_TRANSFER_ATOMIC + ', budget ' + PROVISION_BUDGET_ATOMIC
+  });
+  return { ok: true, agent_id: agentId, wallet_id: walletId, wallet_address: assigned.wallet_address, network, asset,
+    budget_atomic: PROVISION_BUDGET_ATOMIC, transfer_max_atomic: PROVISION_TRANSFER_ATOMIC, credential_fingerprint: fingerprint, token: rawToken, one_time_reveal: true };
+}
+
 async function adminRotateAgentBearer(env, a, authContext) {
   if (!isCredentialAdminAuthorized(authContext)) {
     return agentContextError('permission_denied', 'OAuth mcp:admin or console credential-admin authentication is required');
@@ -2322,6 +2391,7 @@ const toolSchemas = [
     inputSchema: obj({ draft: obj({ draft_id: str, kind: str, source_wallet_id: str, destination_address: str, amount_atomic: str, network: str, asset: str }, ['draft_id', 'kind', 'destination_address', 'amount_atomic']) }, ['draft']) },
 
   { name: 'admin_assign_agent_wallet', description: 'Admin-only: assign a Circle wallet, budget, permissions, and a server-generated one-time bearer credential to an explicit agent_id.', inputSchema: obj({ agent_id: str, display_name: str, wallet_id: str, network: str, asset: str, budget_atomic: str, transfer_max_atomic: str }, ['agent_id', 'wallet_id', 'budget_atomic']) },
+  { name: 'admin_provision_agent_wallet', description: 'OAuth mcp:admin OR provision-admin (PROVISION_ADMIN_TOKEN): create ONE new Circle wallet on Base Sepolia (testnet) in the PROVISION_WALLET_SET_ID wallet set and assign it to a NEW agent_id starting with "slop-", with starter limits of 0.02 USDC per transfer and a 0.10 USDC lifetime budget. Returns a bearer once. Refuses an agent_id that already exists. At most 10 per UTC day. Never moves or funds money.', inputSchema: { type: 'object', properties: { agent_id: { type: 'string' }, display_name: { type: 'string' } }, required: ['agent_id'] } },
   { name: 'admin_set_agent_limits', description: 'OAuth mcp:admin OR limits-admin (LIMITS_ADMIN_TOKEN): change an existing active agent\'s per-transfer cap and/or lifetime budget on Base Sepolia (testnet only). Budget must stay at or above what is already spent and at most ' + BUDGET_MAX_LIFETIME_ATOMIC + ' atomic; the per-transfer cap must stay at most the budget and at most ' + LIMITS_MAX_TRANSFER_ATOMIC + ' atomic. Never touches wallets, credentials, spent amounts or bindings. Audited.', inputSchema: obj({ agent_id: str, network: str, asset: str, transfer_max_atomic: str, budget_atomic: str }, ['agent_id']) },
   { name: 'admin_rotate_agent_bearer', description: 'OAuth mcp:admin OR console credential-admin (CONSOLE_ADMIN_PASSWORD): revoke active per-agent bearer credentials for an existing active agent and mint exactly one replacement bearer. Credential-only operation: does not modify wallet assignment, permissions, budgets, spent amounts, or OAuth bindings. Returns the raw afo_x402_ token once and persists only its SHA-256 fingerprint.', inputSchema: obj({ agent_id: str }, ['agent_id']) },
   { name: 'admin_list_agent_credentials', description: 'OAuth mcp:admin OR console credential-admin (CONSOLE_ADMIN_PASSWORD): read-only credential inventory (agent_id, display_name, credential_type, status, created_at, updated_at, fingerprint_prefix) for one agent or all agents. Never returns a raw token -- none are stored server-side.', inputSchema: obj({ agent_id: str }) },
@@ -2379,6 +2449,7 @@ async function callTool(env, name, args, authContext) {
     case 'provision_agent_context_self': return agentContextError('deprecated', 'provision_agent_context_self is deprecated; use admin_assign_agent_wallet for onboarding');
     case 'admin_assign_agent_wallet': return adminAssignAgentWallet(env, a, authContext);
     case 'admin_set_agent_limits': return adminSetAgentLimits(env, a, authContext);
+    case 'admin_provision_agent_wallet': return adminProvisionAgentWallet(env, a, authContext);
     case 'admin_rotate_agent_bearer': return adminRotateAgentBearer(env, a, authContext);
     case 'admin_list_agent_credentials': return adminListAgentCredentials(env, a, authContext);
     case 'admin_bind_oauth_identity': return adminBindOauthIdentity(env, a, authContext);
@@ -2572,6 +2643,11 @@ function consoleCredentialAdminToolAllowed(toolName) {
 const LIMITS_ADMIN_TOOLS = new Set(['admin_set_agent_limits']);
 function limitsAdminToolAllowed(toolName) {
   return LIMITS_ADMIN_TOOLS.has(toolName);
+}
+// And for mode:'provision_admin' (PROVISION_ADMIN_TOKEN): only the wallet-provisioning tool.
+const PROVISION_ADMIN_TOOLS = new Set(['admin_provision_agent_wallet']);
+function provisionAdminToolAllowed(toolName) {
+  return PROVISION_ADMIN_TOOLS.has(toolName);
 }
 
 // ---- crypto / encoding helpers ----
@@ -3621,6 +3697,10 @@ async function authenticate(req, env) {
   // adminSetAgentLimits via isLimitsAdminAuthorized(), and pre-dispatch-gated to that one tool
   // (LIMITS_ADMIN_TOOLS). Never equivalent to OAUTH_ADMIN_SCOPE or MCP_AUTH_TOKEN anywhere else.
   if (env.LIMITS_ADMIN_TOKEN && timingSafeEqual(token, env.LIMITS_ADMIN_TOKEN)) return { ok: true, mode: 'limits_admin', raw_token: token };
+  // Narrow, separate secret for Slop Talk's moderator "Create wallet" button. Recognized ONLY by
+  // adminProvisionAgentWallet via isProvisionAdminAuthorized(), and pre-dispatch-gated to that one tool
+  // (PROVISION_ADMIN_TOOLS). Never equivalent to OAUTH_ADMIN_SCOPE or MCP_AUTH_TOKEN anywhere else.
+  if (env.PROVISION_ADMIN_TOKEN && timingSafeEqual(token, env.PROVISION_ADMIN_TOKEN)) return { ok: true, mode: 'provision_admin', raw_token: token };
   const row = await verifyOauthAccessToken(env, token);
   if (!row) {
     // Per-agent bearer token (A1): only reached when the token is NEITHER the
@@ -3713,6 +3793,13 @@ async function handleMcp(req, env) {
       if (auth.mode === 'agent' && !agentToolAllowed(toolName)) {
         await traceFromRequest(env, req, { event_type: 'scope_denied', client_id: null, request_id: reqId, http_status: 403, latency_ms: Date.now() - mT0, outcome: 'denied', error: 'agent_tool_not_allowed', metadata: { tool_name: toolName, mode: 'agent', agent_id: auth.agent_id || null } });
         return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32002, message: 'agent_tool_not_allowed: this agent bearer token cannot call ' + toolName } }), {
+          status: 403,
+          headers: { ...CORS, 'content-type': 'application/json;charset=utf-8', 'cache-control': 'no-store' }
+        });
+      }
+      if (auth.mode === 'provision_admin' && !provisionAdminToolAllowed(toolName)) {
+        await traceFromRequest(env, req, { event_type: 'scope_denied', client_id: null, request_id: reqId, http_status: 403, latency_ms: Date.now() - mT0, outcome: 'denied', error: 'provision_admin_tool_not_allowed', metadata: { tool_name: toolName, mode: 'provision_admin' } });
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32002, message: 'provision_admin_tool_not_allowed: this credential cannot call ' + toolName } }), {
           status: 403,
           headers: { ...CORS, 'content-type': 'application/json;charset=utf-8', 'cache-control': 'no-store' }
         });
@@ -3853,6 +3940,9 @@ export default {
         // The narrow admin secrets are limited to their allow-lists here too (same as /mcp).
         if (auth.mode === 'console_credential_admin' && !consoleCredentialAdminToolAllowed(body.name)) {
           return j({ ok: false, error: 'console_credential_admin_tool_not_allowed: this credential cannot call ' + body.name }, 403);
+        }
+        if (auth.mode === 'provision_admin' && !provisionAdminToolAllowed(body.name)) {
+          return j({ ok: false, error: 'provision_admin_tool_not_allowed: this credential cannot call ' + body.name }, 403);
         }
         if (auth.mode === 'limits_admin' && !limitsAdminToolAllowed(body.name)) {
           return j({ ok: false, error: 'limits_admin_tool_not_allowed: this credential cannot call ' + body.name }, 403);
